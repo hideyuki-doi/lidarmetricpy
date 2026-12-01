@@ -49,6 +49,8 @@ def _r_sd(v):
 def canopylazr(x, y, z, xy_res=10.0, z_res=1.0, ht_cut=5, k=None):
     """Returns dict with 'x', 'y' (column centres, north-up order) and one array per output raster."""
     x, y, z = (np.asarray(a, np.float64) for a in (x, y, z))
+    if len(z) < 2:
+        raise ValueError(f"canopylazr needs points (got {len(z)})")
     # Tukey outlier removal on z (summary(): type-7 quartiles)
     q1, q3 = _r_quartiles7(z)
     lo_, hi_ = q1 - 1.5 * (q3 - q1), q3 + 1.5 * (q3 - q1)
@@ -151,7 +153,8 @@ def canopylazr(x, y, z, xy_res=10.0, z_res=1.0, ht_cut=5, k=None):
 
 
 def canopylazr_file(path, xy_res=10.0, z_res=1.0, ht_cut=5, k=None):
-    """canopylazr() on all points of a LAS/LAZ file (elevations, as canopyLazR reads them with rlas)."""
+    """canopylazr() on all points of a LAS/LAZ file. Give the raw file (elevations, as canopyLazR reads them with
+    rlas), not a height-normalised one; no DTM is used and the raster grid is canopyLazR's own (xy_res m)."""
     import laspy
     import pandas as pd
     las = laspy.read(path)

@@ -39,14 +39,7 @@ df = compute_tile("tile.laz", x0=-62000, y1=-57750, ncol=40, nrow=30, cell=25,
 `df` has one row per cell with at least one point after the preprocessing (`x`, `y` = cell centre), and the
 same columns whatever the data (`lidarmetricpy.api.output_columns(options)`). `n_points` counts the points of
 the cell; `n` counts those above `zmin` and is NA when there is none, as in lidRmetrics.
-`compute_tiles(jobs, workers="auto", gpu_memory_gb=80, cpu_memory_gb=200)` runs many tiles in parallel
-processes that share one GPU; the budgets are totals, split equally between the workers.
-
-## Quick start
-
-```bash
-python examples/quickstart.py          # metrics of the synthetic test tile on a 10 m grid → examples/quickstart.png
-```
+`compute_tiles` runs many tiles in parallel processes that share one GPU (see "Many tiles" below).
 
 ## Install
 
@@ -56,7 +49,106 @@ pip install "lidarmetricpy[torch] @ git+https://github.com/hideyuki-doi/lidarmet
 pip install "lidarmetricpy @ git+https://github.com/hideyuki-doi/lidarmetricpy"           # NumPy only
 ```
 
-Python ≥ 3.10. Core dependencies: numpy, scipy, pandas, laspy with lazrs, numba, shapely, rasterio.
+Python ≥ 3.10 and git. Core dependencies: numpy, scipy, pandas, laspy with lazrs, numba, shapely, rasterio, psutil.
+To pin a release, append its tag: `...lidarmetricpy@v1.0.1`. Developed and tested on Linux (CUDA 12); Windows
+and macOS (incl. Apple MPS) have not been tested yet: reports are welcome (see "Feedback").
+
+## Quick start
+
+The example uses the synthetic tile of the tests, so it needs a clone of the repository:
+
+```bash
+git clone https://github.com/hideyuki-doi/lidarmetricpy && cd lidarmetricpy
+pip install ".[examples]"              # the package and matplotlib
+python examples/quickstart.py          # ~10 s on a CPU; prints "96 cells, 140 columns"
+                                       # → examples/quickstart_cells.csv, examples/quickstart.png
+```
+
+## Your own data: LAZ + DEM → metrics and a GeoTIFF
+
+```python
+import math, laspy, numpy as np, rasterio
+from rasterio.transform import from_origin
+from lidarmetricpy import compute_tile, Options
+
+LAZ, DEM, CELL = "tile.laz", "dem.tif", 25.0     # one DEM raster; many DEM tiles: gdalbuildvrt dem.vrt *.tif
+with laspy.open(LAZ) as f:
+    h = f.header
+# the grid: the tile's sheet extent if it has one; otherwise the header extent snapped OUTWARDS to whole cells
+x0 = math.floor(h.mins[0] / CELL) * CELL
+y1 = math.ceil(h.maxs[1] / CELL) * CELL
+ncol = math.ceil((h.maxs[0] - x0) / CELL)
+nrow = math.ceil((y1 - h.mins[1]) / CELL)
+df = compute_tile(LAZ, x0=x0, y1=y1, ncol=ncol, nrow=nrow, cell=CELL, dtm=DEM, options=Options.lidr())
+print(df.attrs["stats"]["points"], "of", h.point_count, "points used")   # far fewer: DEM, CRS or grid problem
+
+a = np.full((nrow, ncol), np.nan, "float32")                 # one metric as a raster: zq95 = canopy height
+a[((y1 - df.y) // CELL).astype(int), ((df.x - x0) // CELL).astype(int)] = df.zq95
+with rasterio.open(DEM) as d:
+    crs = d.crs
+with rasterio.open("zq95.tif", "w", driver="GTiff", width=ncol, height=nrow, count=1, dtype="float32", crs=crs,
+                   transform=from_origin(x0, y1, CELL, CELL), nodata=np.nan) as o:
+    o.write(a, 1)
+```
+
+- The point cloud, the grid and the DEM must be in the same projected CRS in metres; nothing is reprojected.
+- `dtm` is a terrain model (DEM/DTM). A surface model (DSM) gives heights near 0; portals often publish both.
+- Canopy height: `zq95` (robust), `zmax` (sensitive to noise) or `tree_h_max`. Rows exist only for cells with
+  points; `x`, `y` are cell centres.
+- Point classification is not read, as in lidR's `readLAS`, so noise classes (7, 18) are used. To drop them,
+  read the points with laspy, filter, and pass a dict `{x, y, z, return_number, number_of_returns, intensity}`
+  as `source` (works with `dtm=`).
+- `compute_tile` warns when the inputs look wrong (an empty table, few of the points used, elevation-like
+  heights without `dtm`, near-zero heights with a DSM-like `dtm`, a grid covering little of the file) and raises
+  `ValueError` when the DTM does not overlap the grid.
+
+## Many tiles
+
+```python
+from lidarmetricpy import compute_tiles, Options
+
+jobs = [dict(name="a", source="a.laz", x0=-62000, y1=-57750, ncol=16, nrow=12, cell=25, dtm="a_dtm.tif"),
+        dict(name="b", source="b.laz", x0=-61600, y1=-57750, ncol=16, nrow=12, cell=25, dtm="b_dtm.tif")]
+if __name__ == "__main__":                   # required: the workers are spawned processes
+    for name, df in compute_tiles(jobs, workers="auto", gpu_memory_gb=80, cpu_memory_gb=200,
+                                  options=Options.lidr(), on_error="return"):
+        if isinstance(df, Exception):
+            print(name, "failed:", df)
+        else:
+            df.to_csv(f"{name}.csv", index=False)
+```
+
+`compute_tiles` is a generator that yields `(name, DataFrame)` in the order of the jobs. The budgets are totals,
+split equally between the workers. Settings shared by all jobs (`options`, budgets, `backend`) are arguments of
+`compute_tiles`, not keys of the jobs. `on_error`: `"raise"` (default) stops at the first failed tile, `"skip"`
+leaves it out, `"return"` yields the exception.
+
+## Options
+
+| option | default | `Options.lidr()` | meaning |
+|---|---|---|---|
+| `zmin` | 0.5 | 0.5 | height floor of the lidRmetrics metrics (lidRmetrics `zmin`) |
+| `zrange` | (-1, 60) | (-inf, inf) | heights kept (preprocessing) |
+| `spike_filter` | True | False | drop the top point of a 1 m column more than 8 m above the next one |
+| `trees`, `crowns` | True | True | tree tops and Dalponte crowns (the 9 tree columns; `trees=False` also drops the gap columns) |
+| `other_packages` | True | True | leafR, PyForestScan and ForestGapR metrics (`enl` is always computed) |
+| `gap_threshold`, `gap_size` | 10, (1, 1e4) | same | ForestGapR `getForestGaps(threshold, size)` |
+| `kde_bw` | 2.0 | 2.0 | bandwidth of the density peaks (lidRmetrics `metrics_kde`) |
+| `float32_exact` | True | True | on float32 devices (Apple MPS), lidRmetrics metrics in float64 on the CPU |
+| `closed_edges` | True | True | points on the right / bottom outer edge belong to the last column / row (lidR) |
+| `threads`, `chunk_points`, `device_prepare`, `laz_threads` | 8, 2e7, True, "auto" | same | speed only; results do not change |
+
+Arguments of `compute_tile` besides the grid: `dtm`, `backend`, `gpu_memory_gb`, `cpu_memory_gb`, `options`,
+`return_trees` (also return the canopy raster and tree tops), `verbose` (print the run statistics, which are
+also in `df.attrs["stats"]`). `lidarmetricpy.output_columns(options)` lists the columns: 140 with the defaults
+(x, y, n_points and 137 metrics), 124 with `other_packages=False`, 128 with `trees=False`.
+
+## Feedback
+
+Please report problems, unexpected values and wishes at
+https://github.com/hideyuki-doi/lidarmetricpy/issues, with `lidarmetricpy.__version__`, the backend, OS and
+Python version, the call you made and the full traceback. Results that differ from lidR are especially
+welcome (validation/ shows how to compare).
 
 ## Backends and memory budgets
 
@@ -345,7 +437,7 @@ from each other by ~1e-14 in sums over many points. On float32 devices (Apple MP
 
 ```bash
 pip install pytest
-pytest            # ~20 s; GPU backends are skipped when their device cannot be used
+pytest            # ~15 s CPU-only (GPU tests skipped), ~2–3 min with a GPU
 ```
 
 - tests/test_reference.py: a synthetic 100 m × 100 m tile (tests/make_synthetic.py: tree crowns, multiple
@@ -395,6 +487,10 @@ paper are in docs/ (docs/make_paper_figs.py), with notes in Japanese in docs/pap
 
 ## Speed and memory
 
+In short (0.4.0, the 111 lidRmetrics outputs + trees, one dense tile of 90.5 M points): CuPy ~6 s, about 30
+times faster than lidR's `metrics_set3` (175 s); NumPy ~99 s, 1.8 times faster; 12 CuPy workers ~1.6 s per
+tile. Details:
+
 Measured on an RTX PRO 6000 Blackwell Max-Q 96 GB and an AMD Threadripper PRO 7955WX (16 cores / 32 threads),
 lidRmetrics metrics + trees (`Options.lidr(other_packages=False)`), one tile per process, nothing else running.
 lidR was run twice with R 4.5.3: with `metrics_set3` (111 outputs, validation/ref_lidr.R) and with only the
@@ -406,7 +502,7 @@ same on both sides (validation/run_timing_lidr.sh, run_timing_py.sh, backend_com
 - **whole process**: start, imports / package loading, work, and saving the cell table, tree tops and canopy
   raster (`/usr/bin/time`, fresh process; Python without a warm-up, so it includes loading compiled code).
 
-| one tile (90.5 M / 48.3 M points) | work (s) | whole process (s) | peak GPU GiB | peak RAM GiB |
+| 0.3.2, 24 metrics + trees: one tile (90.5 M / 48.3 M points) | work (s) | whole process (s) | peak GPU GiB | peak RAM GiB |
 |---|---|---|---|---|
 | CuPy | 5.5 / 3.8 | 6.9 / 4.9 | 22 / 13 | 2.2 / 2.2 |
 | PyTorch CUDA | 5.5 / 3.8 | – | 22 / 13 | 2.9 / 2.9 |
@@ -444,7 +540,14 @@ work (LAZ decoding alone costs 23 CPU-seconds per dense tile and is the floor fo
 GPL-3.0-or-later (LICENSE): the tree detection, Dalponte segmentation, knnidw and spatial-index code are ports
 of lidR (GPL-3, Jean-Romain Roussel). Metric definitions follow lidRmetrics (Tompalski et al.), leafR
 (Almeida et al. 2019), PyForestScan (JOSS 2025), forestr (Atkins et al. 2018), ForestGapR
-(Silva et al. 2019) and canopyLazR (Kamoske et al. 2019); see docs/paper_notes.md §9 for references.
+(Silva et al. 2019) and canopyLazR (Kamoske et al. 2019).
+
+References: Roussel J.-R. et al. 2020, Remote Sensing of Environment 251: 112061 (lidR); Tompalski P., lidRmetrics
+0.1.5, https://github.com/ptompalski/lidRmetrics; Almeida D.R.A. et al. 2019, Remote Sensing 11: 92 (leafR);
+Atkins J.W. et al. 2018, Methods in Ecology and Evolution, doi:10.1111/2041-210X.13061 (forestr); Silva C.A. et
+al. 2019, Methods in Ecology and Evolution, doi:10.1111/2041-210X.13211 (ForestGapR); Kamoske A.G. et al. 2019,
+Forest Ecology and Management 433: 364–375 (canopyLazR); PyForestScan, Journal of Open Source Software 2025,
+doi:10.21105/joss.07314; Dalponte M. & Coomes D.A. 2016, Methods in Ecology and Evolution 7: 1236–1245.
 
 ## Citing
 

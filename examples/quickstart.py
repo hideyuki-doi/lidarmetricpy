@@ -3,8 +3,8 @@ normalised), on a 10 m grid, and four maps of them.
 
     python examples/quickstart.py [backend]        → examples/quickstart_cells.csv, examples/quickstart.png
 
-Runs on a CPU (NumPy) in about a minute; pass cupy, torch-cuda or mps to use a GPU. Needs matplotlib for the
-figure.
+Runs on a CPU (NumPy) in about 10 s; pass cupy, torch-cuda or mps to use a GPU. Needs a clone of the repository
+(the tile is tests/data/synthetic.laz) and matplotlib for the figure (pip install ".[examples]").
 """
 import sys
 from pathlib import Path

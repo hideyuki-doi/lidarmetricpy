@@ -1,5 +1,27 @@
 # Changelog
 
+## Unreleased (1.0.2.dev0, 2026-12-01)
+
+No change to the metric code; values are identical to 1.0.1. Changes after a review of the repository by three
+independent reviewers (new-user, robustness and AI-agent perspectives) before inviting testers:
+
+- Wrong inputs are reported instead of giving silent empty or partial tables: `compute_tile` warns when no point
+  can fall in the grid, when the grid covers less than half of the file's extent, when far fewer points were
+  used than the grid holds (DTM not covering the tile, nodata, zrange), when heights look like elevations
+  without `dtm`, and when heights are near zero with a DSM-like `dtm`; a DTM that does not overlap the grid
+  (e.g. in degrees) raises ValueError instead of a MemoryError; `ncol`, `nrow`, `cell` and `Options` are checked
+  (zrange order, laz_threads, boolean fields); a dict source without return numbers or intensity warns
+- `compute_tiles(on_error="raise" | "skip" | "return")`; settings repeated in a job raise a clear ValueError
+- LAS files are closed after reading (no ResourceWarning; files are no longer held open on Windows)
+- `output_columns` exported from the package, `__all__`; `psutil` declared as a dependency; `examples` extra
+  (matplotlib); `canopylazr` on fewer than two points raises ValueError
+- README: install notes (platforms, pinning a release), Quick start from a clone, "Your own data" recipe
+  (grid from the LAS header, LAZ + DEM → metrics → GeoTIFF), "Many tiles" with the `__main__` guard, an Options
+  table, classification and noise classes, Feedback (issues), English references, test times, speed summary
+- AGENTS.md: grid snapping rule, one DTM raster (VRT), canopy-height columns, output columns by options,
+  compute_tiles as a generator, canopylazr_file input, MPS exactness consistent with the README, classification,
+  what the new warnings mean, ref_lidr.R input, corrected paths and test times
+
 ## 1.0.1 (2026-11-22)
 
 No change to the metric code; values are identical to 1.0.0. Documentation and validation files only:

@@ -67,6 +67,7 @@ class Grid:
 
 @dataclass
 class Options:
+    """Settings of compute_tile (README "Options"). Options.lidr() gives the lidR-identical settings."""
     zmin: float = 0.5
     zrange: tuple = (-1.0, 60.0)
     spike_filter: bool = True          # drop the top point of a 1 m column if it is > 8 m above the next one
@@ -84,6 +85,17 @@ class Options:
     #                                    (equal to lidR); False keeps them on the device (faster, ~1e-5 off)
     closed_edges: bool = True          # points exactly on the right / bottom outer edge belong to the last column /
     #                                    row, as in lidR (terra); False: half-open grid, for tiles that share edges
+
+    def __post_init__(self):
+        z0, z1 = self.zrange
+        if not z0 < z1:
+            raise ValueError(f"zrange must be (low, high) with low < high, got {self.zrange}")
+        if self.laz_threads not in ("auto", "parallel", "single"):
+            raise ValueError(f"laz_threads must be 'auto', 'parallel' or 'single', got {self.laz_threads!r}")
+        for k in ("spike_filter", "trees", "crowns", "device_prepare", "other_packages", "float32_exact",
+                  "closed_edges"):
+            if not isinstance(getattr(self, k), (bool, np.bool_)):
+                raise TypeError(f"Options.{k} must be True or False, got {getattr(self, k)!r}")
 
     @classmethod
     def lidr(cls, **kw):
@@ -170,6 +182,8 @@ def _read(source, grid, opt, rows_keep=None):
             arr = {kk: v[m] for kk, v in arr.items()}
         bk.add(row, arr)
         meta["n_read"] += int(k.sum())
+    if raw:
+        f.close()
     meta.update(scale=np.asarray(scale, np.float64), offset=np.asarray(offset, np.float64), raw=raw, n_total=base)
     return bk, meta
 
@@ -188,6 +202,12 @@ def _dtm_window(dtm, grid):
         t = s.transform
         if t.b != 0 or t.d != 0 or t.a <= 0 or t.e >= 0:
             raise ValueError("the DTM must be north-up without rotation")
+        b = s.bounds
+        if grid.x1 <= b.left or grid.x0 >= b.right or grid.y1 <= b.bottom or grid.y0 >= b.top:
+            raise ValueError(
+                f"the DTM ({dtm}) does not overlap the grid: DTM x {b.left:.6g}–{b.right:.6g}, y {b.bottom:.6g}–"
+                f"{b.top:.6g}; grid x {grid.x0:.6g}–{grid.x1:.6g}, y {grid.y0:.6g}–{grid.y1:.6g}. The point cloud, "
+                f"the grid and the DTM must be in the same projected CRS (metres); lidarmetricpy does not reproject")
         w = from_bounds(grid.x0, grid.y0, grid.x1, grid.y1, t)
         c0, r0 = math.floor(w.col_off) - 1, math.floor(w.row_off) - 1
         c1, r1 = math.ceil(w.col_off + w.width) + 1, math.ceil(w.row_off + w.height) + 1
@@ -295,27 +315,131 @@ def _prepare_row(P, meta, grid, opt, dtm_a, ok=None):
     return x, y, z, ok
 
 
+def _check_inputs(source, x0, y1, ncol, nrow, cell, dtm, opt):
+    """Arguments and the overlap of file, grid and DTM, before any work. Returns what _diagnose needs."""
+    import warnings
+    for k, v in (("ncol", ncol), ("nrow", nrow)):
+        if isinstance(v, bool) or not float(v).is_integer() or v < 1:
+            raise ValueError(f"{k} must be a positive integer, got {v!r}")
+    for k, v in (("x0", x0), ("y1", y1), ("cell", cell)):
+        if not np.isfinite(float(v)):
+            raise ValueError(f"{k} must be a finite number, got {v!r}")
+    if not cell > 0:
+        raise ValueError(f"cell must be > 0, got {cell!r}")
+    gx0, gx1, gy0, gy1 = x0, x0 + ncol * cell, y1 - nrow * cell, y1
+    info = {"expected": None}
+    if isinstance(source, dict):
+        n = len(source["x"])
+        if "return_number" not in source or "number_of_returns" not in source:
+            warnings.warn("source dict has no return_number / number_of_returns: every point is taken as a single "
+                          "return, so return-based metrics are not informative", stacklevel=3)
+        if "intensity" not in source and opt.other_packages:
+            warnings.warn("source dict has no intensity: it is taken as 1, which affects HOME (other_packages)",
+                          stacklevel=3)
+        info["expected"] = n
+        return info
+    import laspy
+    with laspy.open(source) as f:
+        h = f.header
+        (fx0, fy0), (fx1, fy1), n = h.mins[:2], h.maxs[:2], h.point_count
+        las_crs = None
+        try:
+            las_crs = h.parse_crs()
+        except Exception:  # noqa: BLE001  (no or unreadable CRS records)
+            pass
+    ox = max(0.0, min(gx1, fx1) - max(gx0, fx0))
+    oy = max(0.0, min(gy1, fy1) - max(gy0, fy0))
+    if n and (gx1 < fx0 or gx0 > fx1 or gy1 < fy0 or gy0 > fy1):
+        warnings.warn(
+            f"no point of {source} can fall in the grid, so the table will be empty: file x {fx0:.6g}–{fx1:.6g}, y "
+            f"{fy0:.6g}–{fy1:.6g}; grid x {gx0:.6g}–{gx1:.6g}, y {gy0:.6g}–{gy1:.6g}. x0 and y1 are the LEFT and TOP "
+            f"edges of the grid, in the file's CRS", stacklevel=3)
+        info["outside"] = True
+        return info
+    area = (fx1 - fx0) * (fy1 - fy0)
+    share = (ox * oy / area) if area > 0 else 1.0
+    if share < 0.5:
+        warnings.warn(f"only {share:.0%} of the file's extent lies in the grid (x0, y1 are the left and top edges; "
+                      f"without a sheet extent take x0 = floor(min x / cell) * cell, y1 = ceil(max y / cell) * cell)",
+                      stacklevel=3)
+    info["expected"] = n * min(share, 1.0)
+    if dtm is not None and las_crs is not None:
+        try:
+            import rasterio
+            with rasterio.open(dtm) as r:
+                dcrs = r.crs
+            if dcrs is not None and las_crs.to_epsg() and dcrs.to_epsg() and las_crs.to_epsg() != dcrs.to_epsg():
+                warnings.warn(f"the point cloud (EPSG:{las_crs.to_epsg()}) and the DTM (EPSG:{dcrs.to_epsg()}) "
+                              f"declare different CRSs; lidarmetricpy does not reproject", stacklevel=3)
+        except Exception:  # noqa: BLE001  (no PROJ database, unreadable CRS: skip the comparison)
+            pass
+    return info
+
+
+def _diagnose(df, info, dtm, opt):
+    """Warnings for results that usually mean wrong inputs (the values themselves are not changed)."""
+    import warnings
+    used = df.attrs.get("stats", {}).get("points", 0)
+    exp = info.get("expected")
+    hints = ("check that x0/y1 are the grid's left/top edges in the point cloud's CRS, that the DTM covers the "
+             "tile in the same CRS")
+    if dtm is None:
+        hints += ", and that Z is height above ground (dtm=None); elevations above zrange are dropped"
+    else:
+        hints += ", and that the DTM is a terrain model (DEM/DTM), not a surface model (DSM)"
+    if not used:
+        if not info.get("outside"):                       # already said in _check_inputs
+            warnings.warn(f"no point was used, so the table is empty: {hints}", stacklevel=3)
+        return
+    if exp and used < 0.8 * exp:
+        warnings.warn(f"only {used:,} of about {int(exp):,} points in the grid were used (the rest had no DTM value, "
+                      f"lay outside zrange {opt.zrange} or were spikes): {hints}", stacklevel=3)
+    if len(df) and "zmax" in df:
+        zmax = float(np.nanmedian(df.zmax.to_numpy(np.float64)))
+        if dtm is None and zmax > 150:
+            warnings.warn(f"the median cell zmax is {zmax:.0f} m: Z looks like elevation, not height above ground; "
+                          f"pass dtm=", stacklevel=3)
+        if dtm is not None and zmax < 0.5:
+            warnings.warn(f"the median cell zmax is {zmax:.2f} m: heights are near zero everywhere; if the tile has "
+                          f"vegetation or buildings, the DTM may be a surface model (DSM)", stacklevel=3)
+
+
 def compute_tile(source, x0, y1, ncol=40, nrow=30, cell=25.0, dtm=None, backend="auto",
                  gpu_memory_gb=None, cpu_memory_gb=None, options=None, return_trees=False, verbose=False,
                  max_memory_gb=None, host_memory_gb=None):
     """Metrics for one grid (usually one tile). Returns a DataFrame with one row per cell that has points.
 
-    source : path to LAS/LAZ, or dict with x, y, z (height above ground if dtm is None), return_number,
-             number_of_returns
-    x0, y1 : left and top edge of the grid; ncol × nrow cells of size cell (m)
-    dtm    : path to a terrain raster (heights are z - DTM at the point, nearest cell), or None
+    source : path to LAS/LAZ, or dict of arrays x, y, z (height above ground if dtm is None) and, optionally,
+             return_number, number_of_returns, intensity (missing: 1 of 1 returns, intensity 1, with a warning).
+             Point classification is not read (as lidR's readLAS): to drop noise classes, filter the points and
+             pass them as a dict
+    x0, y1 : left and top edge of the grid, in the CRS of the points; ncol × nrow cells of size cell (m)
+    dtm    : path to one terrain raster (DEM/DTM, not a DSM; mosaic tiles into a VRT) in the same CRS: heights are
+             z minus the DTM pixel that contains the point; points outside the DTM or on nodata are dropped.
+             None: z is already height above ground
     backend: 'auto', 'cupy', 'torch' (cuda / mps / cpu), 'torch-cuda', 'mps', 'torch-cpu', 'numpy'
     gpu_memory_gb: GPU memory budget in GiB (Apple MPS: unified memory). None = 70 % of the free GPU memory.
                    No effect on the CPU backends.
     cpu_memory_gb: RAM budget in GiB (raw points; on CPU backends also the working set). None = 60 % of free RAM.
+    options: Options (default Options(); Options.lidr() for lidR-identical values)
     return_trees : also return (canopy raster, raster layout, (rows, cols, crown areas) of the tree tops)
+    verbose: print the run statistics (also in df.attrs["stats"]: points used, blocks, seconds)
     max_memory_gb, host_memory_gb: old names of gpu_memory_gb and cpu_memory_gb (deprecated)
+
+    Wrong inputs are caught where possible: a DTM that does not overlap the grid raises ValueError; a grid
+    outside the file, an empty table, few points used, elevation-like heights without dtm, or near-zero heights with a DSM-like dtm
+    give a warning.
     """
+    opt = options or Options()
+    info = _check_inputs(source, x0, y1, ncol, nrow, cell, dtm, opt)
+    ncol, nrow = int(ncol), int(nrow)
     B = get_backend(backend)
     gpu_memory_gb, cpu_memory_gb = _budget_args(B, gpu_memory_gb, cpu_memory_gb, max_memory_gb, host_memory_gb)
     with np.errstate(divide="ignore", invalid="ignore"):     # empty cells and layers give NaN on purpose
-        return _compute_tile(source, x0, y1, ncol, nrow, cell, dtm, B, gpu_memory_gb, cpu_memory_gb,
-                             options or Options(), return_trees, verbose)
+        out = _compute_tile(source, x0, y1, ncol, nrow, cell, dtm, B, gpu_memory_gb, cpu_memory_gb,
+                            opt, return_trees, verbose)
+    _diagnose(out[0] if return_trees else out, info, dtm, opt)
+    return out
 
 
 def _compute_tile(source, x0, y1, ncol, nrow, cell, dtm, B, gpu_memory_gb, cpu_memory_gb, opt, return_trees,
@@ -740,6 +864,8 @@ def _device_tile(source, grid, opt, B, dtm_a, T, block_pts, read_points=None):
         base += n
         pos += m
         del k
+    if scale is not None:
+        f.close()
     P = [a[:pos] for a in P] if P is not None else []
     B.free()
     T["read"] += time.time() - t
@@ -822,23 +948,40 @@ def _init_worker(threads):
 
 
 def _worker(args):
-    job, kw = args
+    job, kw, on_error = args
     job = dict(job)
     name = job.pop("name", None)
-    df = compute_tile(**job, **kw)
-    return name, df
+    if on_error == "raise":
+        return name, compute_tile(**job, **kw)
+    try:
+        return name, compute_tile(**job, **kw)
+    except Exception as e:  # noqa: BLE001
+        return name, e
 
 
 def compute_tiles(jobs, workers="auto", backend="auto", gpu_memory_gb=None, cpu_memory_gb=None,
-                  points_per_tile=None, max_memory_gb=None, host_memory_gb=None, **kw):
+                  points_per_tile=None, max_memory_gb=None, host_memory_gb=None, on_error="raise", **kw):
     """Run compute_tile for many tiles in parallel processes sharing one machine.
 
-    jobs: list of dicts with compute_tile arguments (source, x0, y1, ...) and an optional 'name'.
+    jobs: list of dicts with compute_tile arguments (source, x0, y1, ncol, nrow, cell, dtm) and an optional
+          'name'; settings shared by all jobs (options=, ...) go in **kw and must not be repeated in the jobs.
     gpu_memory_gb / cpu_memory_gb are the TOTAL budgets (GiB); each worker gets an equal share.
     None = 70 % of the free GPU memory / 60 % of the free RAM.
-    workers='auto': as many as fit in the budget (points_per_tile points each), at most CPU/2.
-    Yields (name, DataFrame) in the order of jobs.
+    workers='auto': as many as fit in the budget (points_per_tile points each, default 60 million), at most CPU/2.
+    decode_threads (in **kw): threads of the LAZ decoder per worker (None = all cores).
+    on_error: 'raise' (stop at the first failed tile), 'skip' (leave it out) or 'return' (yield (name, exception)).
+    A generator: yields (name, DataFrame) in the order of jobs. Workers are spawned processes, so a script that
+    calls compute_tiles needs an `if __name__ == "__main__":` guard.
     """
+    if on_error not in ("raise", "skip", "return"):
+        raise ValueError(f"on_error must be 'raise', 'skip' or 'return', got {on_error!r}")
+    jobs = list(jobs)
+    shared = {"backend", "gpu_memory_gb", "cpu_memory_gb", "max_memory_gb", "host_memory_gb", *kw}
+    for j in jobs:
+        clash = shared & set(j)
+        if clash:
+            raise ValueError(f"job {j.get('name', j.get('source'))!r} repeats {sorted(clash)}, which compute_tiles "
+                             f"sets for all jobs; pass them once as arguments of compute_tiles")
     import multiprocessing as mp
     import os
     from concurrent.futures import ProcessPoolExecutor
@@ -869,5 +1012,7 @@ def compute_tiles(jobs, workers="auto", backend="auto", gpu_memory_gb=None, cpu_
     threads = kw.pop("decode_threads", None)
     ctx = mp.get_context("spawn")
     with ProcessPoolExecutor(workers, mp_context=ctx, initializer=_init_worker, initargs=(threads,)) as ex:
-        for name, df in ex.map(_worker, [(j, kw) for j in jobs]):
+        for name, df in ex.map(_worker, [(j, kw, on_error) for j in jobs]):
+            if isinstance(df, Exception) and on_error == "skip":
+                continue
             yield name, df
